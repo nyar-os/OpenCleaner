@@ -3,17 +3,24 @@
     "private": true,
     "type": "module",
     "packageManager": "pnpm@10.28.0",
-    "description": "Standalone open-cleaner workspace (crates = Rust, packages = TS)",
-    "license": "MIT",
+    "description": "Disk cleanup toolkit — scan, categorize, and safely reclaim disk space with reversible actions",
+    "license": "Apache-2.0",
+    "keywords": ["disk-cleanup", "big-files", "duplicates", "registry", "dev-tools"],
     "scripts": {
-        "build:napi": "node --experimental-strip-types scripts/build-napi.ts",
+        "build:napi": "wae native build",
         "build:ts": "pnpm --filter @wae/open-cleaner run build",
         "build:ui": "pnpm --filter @wae/open-cleaner-ui run build && pnpm --filter @wae/open-cleaner-ui run stage",
+        "build:homepage": "pnpm --filter @wae/open-cleaner-homepage run build",
         "build": "pnpm run build:napi && pnpm run build:ts && pnpm run build:ui",
+        "stage:native": "wae native stage",
+        "smoke:native": "node --experimental-strip-types scripts/smoke-native.ts",
+        "check:skills": "node --experimental-strip-types scripts/check-skills.ts",
         "check:rust": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace",
         "gui": "pnpm run build && pnpm --filter @wae/open-cleaner exec node ./dist/cli.js gui"
     },
     "devDependencies": {
+        "@doki-land/nifty": "^0.1.10",
+        "@wae/wae": "0.0.6",
         "@types/node": "^22.20.4",
         "typescript": "^5.9.2"
     }

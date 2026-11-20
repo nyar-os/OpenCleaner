@@ -1,2 +1,4 @@
 packages:
-  - "packages/*"
+  # Nifty expands only a trailing `/*` segment.
+  - "projects/open-cleaner.ts/packages/*"
+  - "projects/open-cleaner.ts/sites/*"

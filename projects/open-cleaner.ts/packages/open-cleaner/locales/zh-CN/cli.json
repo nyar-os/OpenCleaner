@@ -1,0 +1,49 @@
+{
+    "cli": {
+        "intro": "Open Cleaner — 扫描磁盘占用、清理开发产物、检查注册表残留与 PATH 异常，并可选打开 GUI。",
+        "cmd": {
+            "scan": "扫描目录并打印体积条目",
+            "capabilities": "以 JSON 打印当前平台能力",
+            "dev": "查找并清理可重建的开发产物（默认 dry-run）",
+            "registry": "检查 Windows 注册表残留：卸载残留项、失效文件关联、失效启动项",
+            "env": "检查并编辑 Windows PATH（默认只报告）",
+            "software": "查找已卸载产品遗留的安装目录与配置目录",
+            "temp": "按文件粒度回收临时目录：默认只处理 7 天以上的文件，逐文件做占用探针",
+            "buildRoots": "只清理配置文件中显式声明的构建根目录（默认 dry-run）",
+            "buildDirs": "按显式声明、Cargo 标记与清单锚点发现外置构建目录（默认只读，--plan 出计划，--yes 才删除）",
+            "audit": "以 JSON 行打印追加式能力审计历史",
+            "gui": "打开 GUI 窗口",
+            "version": "打印包版本"
+        },
+        "opt": {
+            "root": "要扫描的目录（默认系统临时目录）",
+            "devRoot": "查找项目清单的工程根（可重复，默认当前目录）",
+            "includeGlobal": "同时包含二级全局缓存：可重建，但需要重新下载",
+            "only": "只选择该名称的产物目录：多个名称可重复该旗标或用逗号分隔，例如 --only target,node_modules",
+            "maxDepth": "查找项目清单时的最大目录深度",
+            "mode": "删除方式：trash 保留回收站副本，permanent 不可恢复",
+            "concurrency": "清理并发数：默认 1（串行），限制在 1..=8；只有在高延迟磁盘上提高并发才有意义",
+            "yes": "执行已选改动，而不是只打印预览",
+            "scope": "PATH 作用域：user 或 machine",
+            "index": "dry-run 报告中的 PATH 条目序号（可重复）",
+            "backupDir": "PATH 备份 JSON 与 .reg 还原脚本的目录",
+            "legacy": "改用旧的失效安装路径检查，而不是残留分析",
+            "limit": "最多打印的条目数",
+            "title": "GUI 窗口标题",
+            "actorId": "记录到每次能力调用的 actor id（默认读取 WAE_ACTOR_ID）",
+            "actorKind": "actor 类型：user 或 agent（默认读取 WAE_ACTOR_KIND）",
+            "actorSource": "actor 入口来源，例如 cli、gui、plugin（默认 cli）",
+            "actorFilter": "只显示该 actor id 的记录",
+            "since": "只显示该 Unix 毫秒时间戳及之后的记录",
+            "capability": "只显示该能力名的记录",
+            "olderThanDays": "只处理早于该天数的临时文件（默认 7，最大 365）",
+            "sample": "计划中打印的样本文件数；0 表示打印全部",
+            "config": "构建根目录配置文件；默认位于用户数据目录 open-cleaner/build-roots.conf",
+            "cwd": "解析 Cargo 配置的工作目录（默认当前目录）",
+            "probeRoot": "探测构建产物的根（可重复，只认 CACHEDIR.TAG 加 Cargo 标记，不看目录名）",
+            "minBytes": "未覆盖目录的体积下限，单位字节（默认 536870912，即 512 MB）",
+            "plan": "只打印合并后的清理计划：每个路径一个计划项、一个所有者",
+            "depth": "每个根向下检查的层数（默认 2；1 只检查该根的直属子目录；系统临时目录固定为 4，该不对称是刻意的）"
+        }
+    }
+}
