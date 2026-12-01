@@ -30,6 +30,10 @@ pnpm run build
 pnpm run gui
 ```
 
+## 下游安装
+
+以 WAE 构建、需要常驻全局命令的应用，应按 [install-migration.md](install-migration.md) 安装到 npm 全局前缀，而不是复制到 `%LOCALAPPDATA%\<App>\app` 再用 `npm link` 暴露。
+
 ## Audit
 
 Actor attribution for every capability call comes from `--actor-id`, `--actor-kind` and `--actor-source`, or from `WAE_ACTOR_ID` / `WAE_ACTOR_KIND` / `WAE_ACTOR_SOURCE`. Records use the shared `wae.audit/v0` JSONL schema, land under `WAE_AUDIT_DIR` (or the platform state directory), and rotate by size. The GUI reads the same history through its `audit` IPC message.

@@ -1126,6 +1126,8 @@ pub enum BuildDirSkipReason {
     ManifestMissing,
     /// The path no longer matches a rule for its suffix.
     RuleMismatch,
+    /// The directory measured zero bytes, so deleting it reclaims nothing.
+    Empty,
     /// A process holds the directory open.
     InUseOrLocked,
     /// The operator-declared build-root config owns this path.
@@ -1144,6 +1146,7 @@ impl BuildDirSkipReason {
             Self::DeclarationGone => "declaration-gone",
             Self::ManifestMissing => "manifest-missing",
             Self::RuleMismatch => "rule-mismatch",
+            Self::Empty => "empty",
             Self::InUseOrLocked => "in-use-or-locked",
             Self::BuildRootOwned => "build-root-owned",
         }
@@ -1286,6 +1289,7 @@ fn gate_reason(reason: SkipReason) -> BuildDirSkipReason {
         SkipReason::RuleMismatch => BuildDirSkipReason::RuleMismatch,
         SkipReason::NotFound => BuildDirSkipReason::NotFound,
         SkipReason::NotADirectory => BuildDirSkipReason::NotADirectory,
+        SkipReason::Empty => BuildDirSkipReason::Empty,
         SkipReason::InUseOrLocked => BuildDirSkipReason::InUseOrLocked,
     }
 }

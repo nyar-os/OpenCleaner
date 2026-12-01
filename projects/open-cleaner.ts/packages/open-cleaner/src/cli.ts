@@ -159,16 +159,23 @@ function printProfile(label: string, profile: DevProfile | null | undefined, tot
 cli.command('scan', 'cli.cmd.scan')
     .option('--root <path>', 'cli.opt.root')
     .option('--limit <n>', 'cli.opt.limit', limitOption)
+    .option('--by-dir', 'cli.opt.scanByDir')
     .actionCtx(async (options) => {
         applyActor(options);
         const root = text(options, 'root');
         const limit = numberOption(options, 'limit');
-        const report = scan({ root, limit });
+        const report = scan({ root, limit, byDir: flag(options, 'by-dir') });
         console.log(`root: ${report.root}`);
         console.log(`total: ${formatBytes(report.totalBytes)}${report.unreadableDirs ? ' (lower bound: unreadable subtrees excluded)' : ''}`);
         if (report.unreadableDirs) {
             console.log(`unreadable dirs: ${report.unreadableDirs} (skipped, not measured)`);
             for (const path of report.unreadablePaths) console.log(`  skipped: ${path}`);
+        }
+        if (report.dirs.length) {
+            console.log('first-level directories:');
+            for (const entry of report.dirs) {
+                console.log(`${formatBytes(entry.bytes).padStart(10)}  ${entry.path}`);
+            }
         }
         for (const entry of report.entries) {
             console.log(`${formatBytes(entry.bytes).padStart(10)}  ${entry.kind.padEnd(6)}  ${entry.path}`);
@@ -190,9 +197,11 @@ cli.command('dev', 'cli.cmd.dev')
     .option('--limit <n>', 'cli.opt.limit', limitOption)
     .option('--mode <mode>', 'cli.opt.mode', { enum: ['trash', 'permanent'] })
     .option('--concurrency <n>', 'cli.opt.concurrency', integerOption('concurrency', 1))
+    .option('--no-cache', 'cli.opt.noCache')
     .option('--yes', 'cli.opt.yes')
     .actionCtx(async (options) => {
         applyActor(options);
+        if (flag(options, 'no-cache')) process.env.OPEN_CLEANER_NO_CACHE = '1';
         const roots = list(options, 'root');
         const includeGlobal = flag(options, 'include-global');
         const only = list(options, 'only')
@@ -205,6 +214,13 @@ cli.command('dev', 'cli.cmd.dev')
             const plan = devPlan({ roots, includeGlobal, maxDepth: numberOption(options, 'max-depth'), limit: numberOption(options, 'limit') }, mode);
             console.log(`roots: ${plan.roots.join(', ')}`);
             console.log(`mode: ${plan.mode}${plan.modeSupported ? '' : ' (unsupported on this platform)'}`);
+            if (plan.cache) {
+                const detail =
+                    plan.cache.status === 'hit'
+                        ? `${plan.cache.verifiedDirs} dirs verified`
+                        : plan.cache.reason ?? '';
+                console.log(`cache: ${plan.cache.status}${detail ? `  (${detail})` : ''}`);
+            }
             console.log(`total: ${formatBytes(plan.totalBytes)}  removable: ${formatBytes(plan.removableBytes)}  skipped: ${formatBytes(plan.skippedBytes)}`);
             for (const warning of plan.warnings) console.log(`warning: ${warning}`);
 

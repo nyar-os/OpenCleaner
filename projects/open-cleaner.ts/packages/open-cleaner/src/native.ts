@@ -21,11 +21,15 @@ export type ScanReport = {
     unreadablePaths: string[];
     scannedAtUnixMs: number;
     entries: ScanEntry[];
+    /** First-level directory totals, largest first, when `byDir` was requested. */
+    dirs: ScanEntry[];
 };
 
 export type ScanOptions = {
     root?: string;
     limit?: number;
+    /** Aggregate each file's bytes under its first-level directory below the root. */
+    byDir?: boolean;
 };
 
 export type RegistryOptions = {
@@ -138,6 +142,19 @@ export type DevProfile = {
     peakHandleCount?: number | null;
 };
 
+/** How the verified scan cache related to this scan. */
+export type DevCacheStatus = 'hit' | 'miss' | 'unavailable';
+
+export type DevCacheState = {
+    status: DevCacheStatus;
+    /** Why the cache was not reused, e.g. `no-cache-file` or `changed`. */
+    reason?: string | null;
+    /** Directories a cached walk covered, proven unchanged by the journal. */
+    verifiedDirs: number;
+    /** Journal cursor the walk result was recorded at. */
+    cursor?: number | null;
+};
+
 export type DevScanReport = {
     roots: string[];
     scannedProjects: number;
@@ -145,6 +162,8 @@ export type DevScanReport = {
     artifacts: DevArtifact[];
     warnings: string[];
     scannedAtUnixMs: number;
+    /** `null` when the caller disabled the cache. */
+    cache?: DevCacheState | null;
     profile?: DevProfile | null;
 };
 
@@ -157,6 +176,7 @@ export type DevSkipReason =
     | 'rule-mismatch'
     | 'not-found'
     | 'not-a-directory'
+    | 'empty'
     | 'in-use-or-locked';
 
 export type DevPlanItem = {
@@ -175,6 +195,8 @@ export type DevPlan = {
     skippedBytes: number;
     warnings: string[];
     scannedAtUnixMs: number;
+    /** How the scan that produced these items related to the cache. */
+    cache?: DevCacheState | null;
     profile?: DevProfile | null;
 };
 
@@ -637,6 +659,7 @@ export type BuildDirSkipReason =
     | 'declaration-gone'
     | 'manifest-missing'
     | 'rule-mismatch'
+    | 'empty'
     | 'in-use-or-locked'
     | 'build-root-owned';
 

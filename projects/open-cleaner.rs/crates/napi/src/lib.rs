@@ -50,7 +50,7 @@ impl IpcHandler for ScanIpcHandler {
             "scan" => {
                 let id = value.get("id").cloned().unwrap_or(Value::Null);
                 let root = value.get("root").and_then(|v| v.as_str()).map(|s| s.to_string());
-                match audited_scan(ScanOptions { root, limit: Some(100) }) {
+                match audited_scan(ScanOptions { root, limit: Some(100), by_dir: true }) {
                     Ok(report) => {
                         let reply = json!({
                             "type": "scanResult",
@@ -185,17 +185,21 @@ fn audited_audit_query(filter: &Query) -> Result<Vec<wae::audit::Entry>> {
 fn scan_options_from_js(arg: Option<JsValue>) -> Result<ScanOptions> {
     let Some(obj) = arg
     else {
-        return Ok(ScanOptions { root: None, limit: Some(50) });
+        return Ok(ScanOptions { root: None, limit: Some(50), by_dir: false });
     };
     if obj.is_undefined()? {
-        return Ok(ScanOptions { root: None, limit: Some(50) });
+        return Ok(ScanOptions { root: None, limit: Some(50), by_dir: false });
     }
     let root = optional_string_prop(obj, "root")?;
     let limit = match obj.get_named("limit") {
         Ok(v) if !v.is_undefined()? && v.type_of()? == sys::napi_number => Some(v.as_i64()?.max(1) as usize),
         _ => Some(50),
     };
-    Ok(ScanOptions { root, limit })
+    let by_dir = match obj.get_named("byDir") {
+        Ok(v) if !v.is_undefined()? && v.type_of()? == sys::napi_boolean => v.as_bool()?,
+        _ => false,
+    };
+    Ok(ScanOptions { root, limit, by_dir })
 }
 
 fn report_to_js(env: Env, report: &open_cleaner_core::ScanReport) -> Result<JsValue> {
@@ -220,6 +224,16 @@ fn report_to_js(env: Env, report: &open_cleaner_core::ScanReport) -> Result<JsVa
         arr.set_element(i as u32, item)?;
     }
     obj.set_named("entries", arr)?;
+
+    let dirs = env.array_with_length(report.dirs.len())?;
+    for (i, entry) in report.dirs.iter().enumerate() {
+        let item = env.object()?;
+        item.set_named("path", env.string(&entry.path)?)?;
+        item.set_named("bytes", env.int64(entry.bytes as i64)?)?;
+        item.set_named("kind", env.string(&entry.kind)?)?;
+        dirs.set_element(i as u32, item)?;
+    }
+    obj.set_named("dirs", dirs)?;
     Ok(obj)
 }
 

@@ -22,6 +22,7 @@ mod safety;
 pub mod scan;
 pub mod software;
 pub mod temp;
+pub mod usn;
 
 pub use anchors::{
     BuildRootCleanItem, BuildRootCleanOptions, BuildRootCleanReport, BuildRootConfig, BuildRootDeclaration, BuildRootEntry, BuildRootOptions,
@@ -34,8 +35,9 @@ pub use build_dirs::{
     build_dir_scan,
 };
 pub use dev::{
-    CleanStatus, DeleteMode, DevArtifact, DevCleanItem, DevCleanOptions, DevCleanReport, DevCleanTarget, DevPlan, DevPlanItem, DevProfile,
-    DevScanOptions, DevScanReport, DevSizeBaseline, DevStageTiming, RiskLevel, SizeSource, SkipReason, dev_clean, dev_plan, dev_scan,
+    CacheStatus, CleanStatus, DeleteMode, DevArtifact, DevCacheState, DevCleanItem, DevCleanOptions, DevCleanReport, DevCleanTarget, DevPlan,
+    DevPlanItem, DevProfile, DevScanOptions, DevScanReport, DevSizeBaseline, DevStageTiming, RiskLevel, SizeSource, SkipReason, dev_clean,
+    dev_plan, dev_scan,
 };
 pub use env::{
     EnvPathBackup, EnvPathCleanItem, EnvPathCleanOptions, EnvPathCleanReport, EnvPathCleanStatus, EnvPathEntry, EnvPathOptions, EnvPathReport,

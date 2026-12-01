@@ -2,7 +2,9 @@
 //! classification. No platform API is called directly here.
 
 use std::{
-    path::{Path, PathBuf},
+    cmp::Ordering,
+    collections::BinaryHeap,
+    path::{Component, Path, PathBuf},
     time::SystemTime,
 };
 
@@ -17,6 +19,11 @@ pub struct ScanOptions {
     pub root: Option<String>,
     /// Maximum number of entries to return (largest first).
     pub limit: Option<usize>,
+    /// Also aggregate every file's bytes under its first-level directory below
+    /// the root. Locating what fills a volume needs directory totals: a top-N
+    /// file list cannot answer "which subtree owns this 79 GB".
+    #[serde(default)]
+    pub by_dir: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,11 +45,35 @@ pub struct ScanReport {
     /// it was measured.
     pub unreadable_paths: Vec<String>,
     pub entries: Vec<ScanEntry>,
+    /// First-level directory totals, largest first, when `by_dir` was requested.
+    #[serde(default)]
+    pub dirs: Vec<ScanEntry>,
     pub scanned_at_unix_ms: u64,
 }
 
 pub fn default_scan_root() -> PathBuf {
     std::env::temp_dir()
+}
+
+/// One file retained by the bounded top-N selection. The ordering is reversed,
+/// so the heap root is the smallest retained file and can be evicted in
+/// `O(log n)` when a larger file appears.
+#[derive(Debug, PartialEq, Eq)]
+struct Ranked {
+    bytes: u64,
+    path: PathBuf,
+}
+
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Ranked {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.bytes.cmp(&self.bytes).then_with(|| other.path.cmp(&self.path))
+    }
 }
 
 /// Depth cap of the scan. Entries deeper than this below the root are not
@@ -60,9 +91,15 @@ pub fn scan(options: ScanOptions) -> Result<ScanReport> {
     // The `boost-fs` walk kernel owns the traversal: the depth bound, the pruning of
     // reparse points that often loop on Windows temp trees, and the listing itself.
     // Entry sizes come from the listing attributes, so the scan never stats twice.
-    let mut entries: Vec<ScanEntry> = Vec::new();
+    //
+    // Only the largest `limit` files are kept. A whole-volume scan walks millions of
+    // files, and holding a path for each of them costs far more than the report it
+    // produces. The heap keeps at most `limit` paths, so memory stays flat while the
+    // total still counts every file.
+    let mut ranked: BinaryHeap<Ranked> = BinaryHeap::with_capacity(limit.min(4096));
     let mut total_bytes = 0u64;
     let mut unreadable: Vec<PathBuf> = Vec::new();
+    let mut dir_bytes: std::collections::BTreeMap<String, u64> = Default::default();
 
     for item in Walker::new(&root).max_depth(MAX_DEPTH).error_policy(ErrorPolicy::Lenient) {
         match item {
@@ -78,7 +115,27 @@ pub fn scan(options: ScanOptions) -> Result<ScanReport> {
                 };
                 let bytes = meta.len();
                 total_bytes = total_bytes.saturating_add(bytes);
-                entries.push(ScanEntry { path: entry.path().display().to_string(), bytes, kind: classify(entry.path(), &root).to_string() });
+                if options.by_dir {
+                    // Attribute the file to its first-level directory below the root;
+                    // files sitting directly in the root share the `(root)` bucket.
+                    // A relative path with more than one component lives in a directory.
+                    let bucket = match path_below(&root, entry.path()) {
+                        Some(relative) if relative.components().count() > 1 => match relative.components().next() {
+                            Some(Component::Normal(name)) => name.to_string_lossy().into_owned(),
+                            _ => "(root)".to_string(),
+                        },
+                        _ => "(root)".to_string(),
+                    };
+                    *dir_bytes.entry(bucket).or_insert(0) += bytes;
+                }
+                // Strictly greater keeps the first file met among equal sizes,
+                // which is what a stable sort of the whole list would report.
+                if ranked.len() < limit || ranked.peek().is_some_and(|smallest| bytes > smallest.bytes) {
+                    if ranked.len() == limit {
+                        ranked.pop();
+                    }
+                    ranked.push(Ranked { bytes, path: entry.path().to_path_buf() });
+                }
             }
             Err(error) => {
                 let Some(path) = error.path()
@@ -103,29 +160,64 @@ pub fn scan(options: ScanOptions) -> Result<ScanReport> {
     unreadable_paths.sort_by_key(|path| (Path::new(path).components().count(), path.clone()));
     unreadable_paths.dedup();
 
-    entries.sort_by_key(|a| std::cmp::Reverse(a.bytes));
-    entries.truncate(limit);
+    let mut entries: Vec<ScanEntry> = ranked
+        .into_vec()
+        .into_iter()
+        .map(|ranked| ScanEntry {
+            path: ranked.path.display().to_string(),
+            bytes: ranked.bytes,
+            kind: classify(&ranked.path, &root).to_string(),
+        })
+        .collect();
+    entries.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
 
     let scanned_at_unix_ms = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
 
-    Ok(ScanReport { root: root.display().to_string(), total_bytes, unreadable_dirs, unreadable_paths, entries, scanned_at_unix_ms })
+    let mut dirs: Vec<ScanEntry> =
+        dir_bytes.into_iter().map(|(name, bytes)| ScanEntry { path: name, bytes, kind: "dir".to_string() }).collect();
+    dirs.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+    if options.by_dir && dirs.len() > limit {
+        dirs.truncate(limit);
+    }
+
+    Ok(ScanReport { root: root.display().to_string(), total_bytes, unreadable_dirs, unreadable_paths, entries, dirs, scanned_at_unix_ms })
 }
 
+/// The path of `path` relative to `root`, or `None` when `path` is not below
+/// `root` (which on Windows still compares components case-insensitively).
+fn path_below<'a>(root: &Path, path: &'a Path) -> Option<&'a Path> {
+    path.strip_prefix(root).ok()
+}
+
+/// Directory names that mark a file as cache content. A component must equal
+/// one of them, so a file whose name merely contains `cache` stays a plain file.
+const CACHE_DIRS: &[&str] = &["cache", "caches", ".cache"];
+
+/// Directory names that mark a file as temporary content.
+const TEMP_DIRS: &[&str] = &["temp", "tmp"];
+
 fn classify(path: &Path, root: &Path) -> &'static str {
-    let text = path.to_string_lossy().to_ascii_lowercase();
-    let root_text = root.to_string_lossy().to_ascii_lowercase();
-    if text.contains("cache") {
-        "cache"
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("log")) {
+        return "log";
     }
-    else if text.contains("temp") || root_text.contains("temp") {
-        "temp"
+    if has_component(path, CACHE_DIRS) {
+        return "cache";
     }
-    else if text.ends_with(".log") {
-        "log"
+    if has_component(path, TEMP_DIRS)
+        || root.file_name().is_some_and(|name| TEMP_DIRS.iter().any(|candidate| name.eq_ignore_ascii_case(*candidate)))
+    {
+        return "temp";
     }
-    else {
-        "file"
-    }
+    "file"
+}
+
+/// Whole-component match, so `mycachedata.json` is never mistaken for cache
+/// content and `attempts/` never for a temp directory.
+fn has_component(path: &Path, names: &[&str]) -> bool {
+    path.components().any(|component| match component {
+        Component::Normal(name) => names.iter().any(|candidate| name.eq_ignore_ascii_case(*candidate)),
+        _ => false,
+    })
 }
 
 #[cfg(test)]
@@ -143,7 +235,7 @@ mod tests {
             f.sync_all().unwrap();
         }
 
-        let report = scan(ScanOptions { root: Some(dir.display().to_string()), limit: Some(10) }).unwrap();
+        let report = scan(ScanOptions { root: Some(dir.display().to_string()), limit: Some(10), by_dir: false }).unwrap();
 
         assert!(
             report.total_bytes >= 2048,
@@ -227,7 +319,7 @@ mod tests {
         let _locked = LockedDir::new(&dir.join("locked"));
         let _locked_nested = LockedDir::new(&dir.join("free").join("locked"));
 
-        let report = scan(ScanOptions { root: Some(dir.display().to_string()), limit: Some(10) }).unwrap();
+        let report = scan(ScanOptions { root: Some(dir.display().to_string()), limit: Some(10), by_dir: false }).unwrap();
 
         // A denied directory skips only its own subtree: the readable sibling
         // is still measured and the denied bytes are not counted.
@@ -243,5 +335,61 @@ mod tests {
         drop(_locked);
         drop(_locked_nested);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The bounded selection keeps exactly the largest files, still reports the
+    /// total of every file, and orders ties by path.
+    #[test]
+    fn limit_keeps_the_largest_files() {
+        let dir = crate::fixtures::fixture_dir("scan-limit");
+        for (name, bytes) in [("a.bin", 1usize), ("b.bin", 2), ("c.bin", 3), ("d.bin", 4), ("e.bin", 5)] {
+            let mut file = fs::File::create(dir.join(name)).unwrap();
+            file.write_all(&vec![0u8; bytes]).unwrap();
+        }
+
+        let report = scan(ScanOptions { root: Some(dir.display().to_string()), limit: Some(3), by_dir: false }).unwrap();
+        let sizes: Vec<u64> = report.entries.iter().map(|entry| entry.bytes).collect();
+        assert_eq!(sizes, vec![5, 4, 3], "{report:#?}");
+        assert_eq!(report.total_bytes, 15);
+        assert!(report.dirs.is_empty(), "no aggregation was requested");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Locating what fills a volume needs per-directory totals: every file's
+    /// bytes land in its first-level bucket, root-level files share `(root)`,
+    /// and the buckets sum to the same total the walk reports.
+    #[test]
+    fn by_dir_aggregates_bytes_per_first_level_directory() {
+        let dir = crate::fixtures::fixture_dir("scan-by-dir");
+        let write = |path: &Path, bytes: usize| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, vec![0u8; bytes]).unwrap();
+        };
+        write(&dir.join("big").join("nested").join("deep.bin"), 7);
+        write(&dir.join("big").join("top.bin"), 3);
+        write(&dir.join("small").join("x.bin"), 1);
+        write(&dir.join("loose.bin"), 2);
+
+        let report = scan(ScanOptions { root: Some(dir.display().to_string()), limit: Some(10), by_dir: true }).unwrap();
+        let buckets: Vec<(&str, u64)> = report.dirs.iter().map(|entry| (entry.path.as_str(), entry.bytes)).collect();
+        assert_eq!(buckets, vec![("big", 10), ("(root)", 2), ("small", 1)], "{report:#?}");
+        assert_eq!(report.dirs.iter().map(|entry| entry.bytes).sum::<u64>(), report.total_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Classification reads whole path components, so a name that merely
+    /// contains `cache` or `temp` is not misfiled.
+    #[test]
+    fn classify_matches_whole_components() {
+        let root = Path::new("C:/work/project");
+        assert_eq!(classify(Path::new("C:/work/project/mycachedata.json"), root), "file");
+        assert_eq!(classify(Path::new("C:/work/project/attempts/plan.bin"), root), "file");
+        assert_eq!(classify(Path::new("C:/work/project/cache/blob.bin"), root), "cache");
+        assert_eq!(classify(Path::new("C:/work/project/.cache/blob.bin"), root), "cache");
+        assert_eq!(classify(Path::new("C:/work/project/logs/run.log"), root), "log");
+        assert_eq!(classify(Path::new("C:/work/project/tmp/blob.bin"), root), "temp");
+        assert_eq!(classify(Path::new("C:/work/project/blob.bin"), Path::new("C:/Users/dev/AppData/Local/Temp")), "temp");
     }
 }

@@ -26,6 +26,9 @@ dist/
 # Nifty local cache
 .cache/
 
+# Local cargo path override (points at the sibling rust-boost checkout; CI uses the pinned rev)
+.cargo/config.toml
+
 # VMZ
 projects/open-cleaner.ts/packages/open-cleaner-ui/.cache/
 

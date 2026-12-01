@@ -10,7 +10,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use boost_fs::walk::{ErrorPolicy, Walker};
+use boost_fs::walk::parallel::{ScanOptions, scan as parallel_scan};
 
 use crate::{
     Error, Result,
@@ -278,49 +278,18 @@ pub(crate) fn probe_file_in_use(_path: &Path) -> bool {
 pub(crate) struct Usage {
     pub bytes: u64,
     pub files: u64,
-    pub dirs: u64,
     pub newest_unix_ms: Option<u64>,
     pub errors: u64,
 }
 
-/// Recursive usage of one directory, measured by the `boost-fs` walk kernel.
-/// Reparse points are never followed, and a directory that cannot be listed
-/// counts as one error without aborting the rest of the dive.
+/// Recursive usage of one directory, measured by the `boost-fs` parallel walk
+/// kernel. Reparse points are never followed, and a directory that cannot be
+/// listed counts as one error without aborting the rest of the dive.
 pub(crate) fn collect_usage(root: &Path) -> Usage {
-    let mut usage = Usage::default();
-    for item in Walker::new(root).error_policy(ErrorPolicy::Lenient) {
-        match item {
-            Ok(entry) => {
-                let Ok(meta) = entry.metadata()
-                else {
-                    usage.errors += 1;
-                    continue;
-                };
-                if platform::is_link_like(&meta) || meta.file_type().is_symlink() {
-                    continue;
-                }
-                if entry.is_folder() {
-                    usage.dirs += 1;
-                    continue;
-                }
-                if !entry.is_file() {
-                    continue;
-                }
-                usage.files += 1;
-                usage.bytes = usage.bytes.saturating_add(meta.len());
-                let modified = meta
-                    .modified()
-                    .ok()
-                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|elapsed| elapsed.as_millis() as u64);
-                if let Some(stamp) = modified {
-                    usage.newest_unix_ms = Some(usage.newest_unix_ms.map_or(stamp, |current| current.max(stamp)));
-                }
-            }
-            Err(_) => usage.errors += 1,
-        }
-    }
-    usage
+    let scan = parallel_scan(root, &ScanOptions::default());
+    let newest_unix_ms =
+        scan.newest_modified.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map(|elapsed| elapsed.as_millis() as u64);
+    Usage { bytes: scan.bytes, files: scan.files, newest_unix_ms, errors: scan.errors }
 }
 
 /// Working directories and per-process temp directories of running processes.

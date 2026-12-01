@@ -3,28 +3,29 @@
 //! Pipeline: manifest-anchored scan → dry-run plan → explicit clean. No
 //! candidate is ever derived from a bare directory name.
 
+mod cache;
 mod global;
 pub mod rules;
 mod trash;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{
-        Mutex, OnceLock,
+        Condvar, Mutex, OnceLock,
         atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
 
-use boost_fs::walk::{ErrorPolicy, Walker};
+use boost_fs::walk::parallel::{ScanOptions, TopKind, scan as parallel_scan};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
     locations::{BaseDirs, base_dirs},
-    platform, safety,
+    platform, safety, usn,
 };
 
 use self::rules::{Ecosystem, ManifestKind, ProjectRule};
@@ -100,8 +101,58 @@ fn profiling_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("OPEN_CLEANER_PROFILE").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
+/// Whether the caller opted out of the verified scan cache. The CLI sets this
+/// from `--no-cache`; the environment form lets a host disable it too.
+fn cache_disabled() -> bool {
+    std::env::var_os("OPEN_CLEANER_NO_CACHE").is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CacheStatus {
+    /// The cached walk was reused; every artifact was measured again.
+    Hit,
+    /// A cache exists but could not be trusted, so the roots were walked.
+    Miss,
+    /// No cache is possible here (no readable journal, or roots on several
+    /// volumes). The walk ran as usual.
+    Unavailable,
+}
+
+/// How the scan related to the verified cache. Read-only: it never changes
+/// which paths are candidates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DevCacheState {
+    pub status: CacheStatus,
+    /// Why the cache was not reused, e.g. `no-cache-file` or `changed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Directories the cached scan covered, proven unchanged by the journal.
+    #[serde(default)]
+    pub verified_dirs: u64,
+    /// Journal cursor the walk result was recorded at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<u64>,
+}
+
+impl DevCacheState {
+    fn hit(verified_dirs: u64, cursor: u64) -> Self {
+        Self { status: CacheStatus::Hit, reason: None, verified_dirs, cursor: Some(cursor) }
+    }
+
+    fn miss(reason: impl Into<String>) -> Self {
+        Self { status: CacheStatus::Miss, reason: Some(reason.into()), verified_dirs: 0, cursor: None }
+    }
+
+    fn unavailable(reason: impl Into<String>) -> Self {
+        Self { status: CacheStatus::Unavailable, reason: Some(reason.into()), verified_dirs: 0, cursor: None }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct ScanProfile {
+    /// Time spent reading and verifying (or writing) the cache.
+    cache: Duration,
     walk: Duration,
     measure: Duration,
     /// Directories listed by the walk itself.
@@ -206,6 +257,9 @@ pub struct DevScanReport {
     pub artifacts: Vec<DevArtifact>,
     pub warnings: Vec<String>,
     pub scanned_at_unix_ms: u64,
+    /// How the verified cache was used. `None` when the caller disabled it.
+    #[serde(default)]
+    pub cache: Option<DevCacheState>,
     pub profile: Option<DevProfile>,
 }
 
@@ -225,6 +279,7 @@ pub enum SkipReason {
     RuleMismatch,
     NotFound,
     NotADirectory,
+    Empty,
     InUseOrLocked,
 }
 
@@ -237,6 +292,7 @@ impl SkipReason {
             Self::RuleMismatch => "rule-mismatch",
             Self::NotFound => "not-found",
             Self::NotADirectory => "not-a-directory",
+            Self::Empty => "empty",
             Self::InUseOrLocked => "in-use-or-locked",
         }
     }
@@ -262,6 +318,9 @@ pub struct DevPlan {
     pub skipped_bytes: u64,
     pub warnings: Vec<String>,
     pub scanned_at_unix_ms: u64,
+    /// How the scan that produced these items related to the cache.
+    #[serde(default)]
+    pub cache: Option<DevCacheState>,
     pub profile: Option<DevProfile>,
 }
 
@@ -343,14 +402,11 @@ pub fn dev_plan(options: DevScanOptions, mode: DeleteMode) -> Result<DevPlan> {
 
     let mut profile = report.profile.take();
     let analysis_start = profile.as_ref().map(|_| Instant::now());
+    // Each check renames a distinct directory (the occupancy probe), so the
+    // artifacts are independent and can be probed in parallel.
+    let reasons = evaluate_all(&report.artifacts, &dirs, walk_worker_count().min(8));
     let mut items = Vec::with_capacity(report.artifacts.len());
-    for artifact in report.artifacts {
-        let skip_reason = evaluate(&artifact, &dirs);
-        if let Some(profile) = profile.as_mut()
-            && items.len() % 256 == 0
-        {
-            profile.sample_peak();
-        }
+    for (artifact, skip_reason) in report.artifacts.into_iter().zip(reasons) {
         items.push(DevPlanItem { removable: skip_reason.is_none(), artifact, skip_reason });
     }
     if let (Some(profile), Some(start)) = (profile.as_mut(), analysis_start) {
@@ -380,6 +436,7 @@ pub fn dev_plan(options: DevScanOptions, mode: DeleteMode) -> Result<DevPlan> {
         skipped_bytes,
         warnings,
         scanned_at_unix_ms: report.scanned_at_unix_ms,
+        cache: report.cache,
         profile,
     })
 }
@@ -650,26 +707,76 @@ fn dev_scan_with(options: DevScanOptions, dirs: &BaseDirs) -> Result<DevScanRepo
     let roots = resolve_roots(&options.roots)?;
     let max_depth = options.max_depth.unwrap_or(5).max(1);
     let cache_roots: Vec<PathBuf> = global::specs(dirs).into_iter().map(|spec| spec.path).collect();
+    let mut profile = profiling_enabled().then(ScanProfile::default);
 
-    let mut collector = Collector {
-        artifacts: BTreeMap::new(),
-        anchors: BTreeSet::new(),
-        scanned_projects: 0,
-        warnings: Vec::new(),
-        dirs,
-        cache_roots: &cache_roots,
-        root_volume: roots.first().and_then(|root| platform::volume_of(root)),
-        profile: profiling_enabled().then(ScanProfile::default),
+    // 1. Try the verified cache. A hit skips the walk, never the measurement.
+    let mut journal: Option<usn::Journal> = None;
+    let mut cache_state: Option<DevCacheState> = None;
+    let mut cached: Option<cache::ScanCache> = None;
+    let mut cache_volume_name: Option<String> = None;
+    let mut cache_serial: Option<u32> = None;
+    let mut cache_cursor: Option<u64> = None;
+
+    if !cache_disabled() {
+        let started = Instant::now();
+        match cache_volume(&roots, dirs, options.include_global) {
+            None => cache_state = Some(DevCacheState::unavailable("multiple-volumes")),
+            Some(volume) => match usn::Journal::open(&volume) {
+                None => cache_state = Some(DevCacheState::unavailable("usn-unavailable")),
+                Some(mut handle) => {
+                    let state = handle.state();
+                    // The cursor is taken before any listing, so the next scan
+                    // replays everything this run could have missed.
+                    cache_cursor = Some(state.next_usn);
+                    cache_serial = usn::volume_serial(&volume);
+                    let scope =
+                        CacheScope { volume: &volume, serial: cache_serial, roots: &roots, max_depth, include_global: options.include_global };
+                    let outcome = match cache::path(dirs).and_then(|file| cache::load(&file, &volume)) {
+                        None => Err("no-cache-file".to_string()),
+                        Some(entry) => cache_verify(&entry, &mut handle, state, &scope).map(|()| entry),
+                    };
+                    match outcome {
+                        Ok(entry) => {
+                            cache_state = Some(DevCacheState::hit(entry.dir_ids.len() as u64, state.next_usn));
+                            cached = Some(entry);
+                        }
+                        Err(reason) => cache_state = Some(DevCacheState::miss(reason)),
+                    }
+                    cache_volume_name = Some(volume);
+                    journal = Some(handle);
+                }
+            },
+        }
+        if let Some(profile) = profile.as_mut() {
+            profile.cache = started.elapsed();
+        }
+    }
+
+    // 2. Reuse the cached walk or run it. Either way every artifact is measured
+    // in this run, so no size in the report predates the scan.
+    let (artifacts, anchors, scanned_projects, mut warnings, mut dir_ids, mut artifact_ids, coverage) = match cached {
+        Some(entry) => {
+            let artifacts = remeasure_artifacts(&entry.artifacts, &mut profile);
+            let anchors: BTreeSet<ManifestKind> = entry.anchors.into_iter().collect();
+            (artifacts, anchors, entry.scanned_projects, entry.warnings, entry.dir_ids, entry.artifact_ids, true)
+        }
+        None => {
+            let mut collector = walk_projects(&roots, max_depth, dirs, &cache_roots, profile.take(), journal.is_some());
+            if options.include_global {
+                collector.collect_global();
+            }
+            profile = collector.profile.take();
+            let coverage = collector.capture_complete;
+            let artifacts = collector.artifacts.into_values().collect();
+            (artifacts, collector.anchors, collector.scanned_projects, collector.warnings, collector.dir_ids, collector.artifact_ids, coverage)
+        }
     };
+    dir_ids.sort_unstable();
+    dir_ids.dedup();
+    artifact_ids.sort_unstable();
+    artifact_ids.dedup();
 
-    for root in &roots {
-        collector.walk(root, 0, max_depth);
-    }
-    if options.include_global {
-        collector.collect_global();
-    }
-
-    let profile = collector.profile.map(|profile| {
+    let profile = profile.map(|profile| {
         let mut report = DevProfile {
             stages: Vec::new(),
             dirs_visited: profile.dirs,
@@ -679,17 +786,42 @@ fn dev_scan_with(options: DevScanOptions, dirs: &BaseDirs) -> Result<DevScanRepo
             peak_working_set_bytes: None,
             peak_handle_count: None,
         };
+        report.add("cache", profile.cache);
         report.add("scan", profile.walk);
         report.add("measurement", profile.measure);
         report.sample_peak();
         report
     });
 
-    let mut artifacts: Vec<DevArtifact> = collector.artifacts.into_values().collect();
+    let mut artifacts: Vec<DevArtifact> = artifacts;
     artifacts.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
 
+    // 3. Persist the walk result for the next run. Only a complete directory
+    // id set is written: one unreadable id would make the cache unsound.
+    if coverage
+        && let (Some(handle), Some(file), Some(volume), Some(serial), Some(cursor)) =
+            (journal.as_mut(), cache::path(dirs), cache_volume_name.as_ref(), cache_serial, cache_cursor)
+    {
+        let entry = cache::ScanCache {
+            version: cache::VERSION,
+            volume: volume.clone(),
+            volume_serial: serial,
+            journal_id: handle.state().id,
+            cursor,
+            roots: root_keys(&roots),
+            max_depth,
+            include_global: options.include_global,
+            scanned_projects,
+            anchors: anchors.iter().copied().collect(),
+            artifacts: artifacts.clone(),
+            warnings: warnings.clone(),
+            dir_ids,
+            artifact_ids,
+        };
+        cache::store(&file, &entry);
+    }
+
     let available = artifacts.len();
-    let mut warnings = collector.warnings;
     let limit = options.limit.unwrap_or(0);
     if limit > 0 && artifacts.len() > limit {
         artifacts.truncate(limit);
@@ -698,13 +830,214 @@ fn dev_scan_with(options: DevScanOptions, dirs: &BaseDirs) -> Result<DevScanRepo
 
     Ok(DevScanReport {
         roots: roots.iter().map(|root| root.display().to_string()).collect(),
-        scanned_projects: collector.scanned_projects,
-        anchors: collector.anchors.iter().map(|kind| kind.id().to_string()).collect(),
+        scanned_projects,
+        anchors: anchors.iter().map(|kind| kind.id().to_string()).collect(),
         artifacts,
         warnings,
         scanned_at_unix_ms: epoch_millis(),
+        cache: cache_state,
         profile,
     })
+}
+
+/// The one volume a cache can describe: every scan root, and every level-2
+/// cache when `include_global` is set, must live on it. A cache is never
+/// written for a multi-volume scan, because one journal cannot cover it.
+fn cache_volume(roots: &[PathBuf], dirs: &BaseDirs, include_global: bool) -> Option<String> {
+    let volume = platform::volume_of(roots.first()?)?;
+    if roots.iter().any(|root| platform::volume_of(root).as_deref() != Some(volume.as_str())) {
+        return None;
+    }
+    if include_global {
+        for spec in global::specs(dirs) {
+            if let Some(other) = platform::volume_of(&spec.path)
+                && other != volume
+            {
+                return None;
+            }
+        }
+    }
+    Some(volume)
+}
+
+/// Normalized, sorted scan roots. Both sides of a cache comparison use this,
+/// so input order never matters.
+fn root_keys(roots: &[PathBuf]) -> Vec<String> {
+    let mut keys: Vec<String> = roots.iter().map(|root| safety::path_key(root)).collect();
+    keys.sort();
+    keys
+}
+
+/// Whether a cache still describes the filesystem.
+///
+/// Everything the cache depends on must match, and the journal must not hold a
+/// single record that could have changed the artifact set since the walk: a
+/// listed directory was renamed or removed, a directory was created inside one,
+/// or a manifest appeared or vanished. Ordinary file writes and changes inside
+/// an artifact subtree are ignored, because those artifacts are measured again
+/// on every scan.
+/// Cache key besides the journal state: the same volume, roots and options.
+struct CacheScope<'a> {
+    volume: &'a str,
+    serial: Option<u32>,
+    roots: &'a [PathBuf],
+    max_depth: usize,
+    include_global: bool,
+}
+
+fn cache_verify(
+    entry: &cache::ScanCache,
+    journal: &mut usn::Journal,
+    state: usn::State,
+    scope: &CacheScope<'_>,
+) -> std::result::Result<(), String> {
+    if !entry.volume.eq_ignore_ascii_case(scope.volume) {
+        return Err("volume-changed".to_string());
+    }
+    if scope.serial != Some(entry.volume_serial) {
+        return Err("volume-serial-changed".to_string());
+    }
+    if entry.journal_id != state.id {
+        return Err("journal-changed".to_string());
+    }
+    if entry.cursor < state.first_usn {
+        return Err("journal-wrapped".to_string());
+    }
+    if entry.cursor > state.next_usn {
+        return Err("cursor-ahead".to_string());
+    }
+    if entry.roots != root_keys(scope.roots) {
+        return Err("roots-changed".to_string());
+    }
+    if entry.max_depth != scope.max_depth {
+        return Err("depth-changed".to_string());
+    }
+    if entry.include_global != scope.include_global {
+        return Err("scope-changed".to_string());
+    }
+
+    let dirs: HashSet<u64> = entry.dir_ids.iter().copied().collect();
+    let artifacts: HashSet<u64> = entry.artifact_ids.iter().copied().collect();
+    // A journal rename of an artifact directory is ambiguous: the occupancy
+    // probe renames every artifact and restores the name immediately, so the
+    // records describe a change that never persisted. Resolve that per record
+    // against the filesystem instead of trusting the journal alone.
+    let artifact_paths: HashMap<u64, PathBuf> = entry
+        .artifacts
+        .iter()
+        .filter_map(|artifact| {
+            let path = PathBuf::from(&artifact.path);
+            let id = usn::file_id(&path)?;
+            Some((id, path))
+        })
+        .collect();
+    let mut changed: Option<String> = None;
+    let completed = journal.replay(entry.cursor, |record| match record_invalidates(&dirs, &artifacts, &artifact_paths, record) {
+        Some(rule) => {
+            changed = Some(format!("{rule}: {}", record.name));
+            false
+        }
+        None => true,
+    });
+    if completed.is_none() {
+        return Err("journal-read-failed".to_string());
+    }
+    if let Some(detail) = changed {
+        return Err(format!("changed ({detail})"));
+    }
+    Ok(())
+}
+
+fn record_invalidates(
+    dirs: &HashSet<u64>,
+    artifacts: &HashSet<u64>,
+    artifact_paths: &HashMap<u64, PathBuf>,
+    record: &usn::Record,
+) -> Option<&'static str> {
+    if let Some(path) = artifact_paths.get(&record.frn) {
+        // Only a rename that left the artifact under the same path is our own
+        // probe round trip. Anything else removes the cached artifact.
+        if usn::file_id(path) == Some(record.frn) {
+            return None;
+        }
+        return Some("artifact");
+    }
+    if dirs.contains(&record.frn) {
+        // A listed directory itself was renamed, deleted or re-tagged.
+        return Some("listed-directory");
+    }
+    if dirs.contains(&record.parent_frn) {
+        // A direct child of a listed directory appeared, vanished or changed
+        // shape. Files only matter when they are (or stop being) an anchor:
+        // ordinary file churn cannot change which artifacts exist.
+        if record.is_directory() {
+            return Some("entry");
+        }
+        if ManifestKind::from_os_name(std::ffi::OsStr::new(&record.name)).is_some() {
+            return Some("anchor");
+        }
+        if record.name.eq_ignore_ascii_case(".git") {
+            return Some("worktree");
+        }
+        return None;
+    }
+    // Outside the walked tree only the artifact directories are recorded, so a
+    // level-2 cache that was renamed or removed still invalidates.
+    (artifacts.contains(&record.frn) && record.removes()).then_some("artifact")
+}
+
+/// Measure cached artifacts again. A reused walk keeps its paths, but never a
+/// size: the bytes and the delete-time baseline are derived from this run.
+///
+/// With several artifacts the trees are measured one per worker, mirroring the
+/// walk. A single tree keeps the host-wide parallelism of the scan kernel.
+fn remeasure_artifacts(cached: &[DevArtifact], profile: &mut Option<ScanProfile>) -> Vec<DevArtifact> {
+    if cached.is_empty() {
+        return Vec::new();
+    }
+    let workers = walk_worker_count().min(8).min(cached.len());
+    let threads = if workers > 1 { 1 } else { 0 };
+    let measure = |artifact: &DevArtifact| {
+        let started = Instant::now();
+        let mut warnings = Vec::new();
+        let stats = dir_size_with(Path::new(&artifact.path), &mut warnings, threads);
+        let measured = DevArtifact { bytes: stats.bytes, baseline: baseline_of(&stats), warnings, ..artifact.clone() };
+        (measured, stats, started.elapsed())
+    };
+
+    let results: Vec<(DevArtifact, SizeStats, Duration)> = if workers <= 1 {
+        cached.iter().map(measure).collect()
+    }
+    else {
+        let next = AtomicUsize::new(0);
+        let measured: Mutex<Vec<(DevArtifact, SizeStats, Duration)>> = Mutex::new(Vec::with_capacity(cached.len()));
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(artifact) = cached.get(index)
+                        else {
+                            break;
+                        };
+                        let result = measure(artifact);
+                        measured.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(result);
+                    }
+                });
+            }
+        });
+        measured.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
+
+    if let Some(profile) = profile.as_mut() {
+        for (_, stats, elapsed) in &results {
+            profile.measure += *elapsed;
+            profile.measured_dirs += stats.dirs;
+            profile.files += stats.files;
+            profile.bytes += stats.bytes;
+        }
+    }
+    results.into_iter().map(|(artifact, _, _)| artifact).collect()
 }
 
 struct Collector<'a> {
@@ -713,29 +1046,191 @@ struct Collector<'a> {
     scanned_projects: usize,
     warnings: Vec<String>,
     dirs: &'a BaseDirs,
-    /// Package-manager cache roots. Their content is a global cache, never a
-    /// rebuildable project of the user's, so the project walk never enters them.
-    cache_roots: &'a [PathBuf],
+    /// Package-manager cache roots as normalized keys. Their content is a
+    /// global cache, never a rebuildable project of the user's, so the project
+    /// walk never enters them. Storing keys costs one conversion per root
+    /// instead of one per directory under test.
+    cache_keys: Vec<String>,
     root_volume: Option<String>,
     profile: Option<ScanProfile>,
+    /// File record numbers are only captured when a journal is readable,
+    /// because each one costs a directory handle.
+    capture_ids: bool,
+    /// Every directory the walk listed, as a 48-bit file record number.
+    dir_ids: Vec<u64>,
+    /// Artifact directories themselves, so a level-2 cache whose parent was
+    /// never walked still invalidates when it is removed.
+    artifact_ids: Vec<u64>,
+    /// False when a directory id could not be read. An incomplete set can only
+    /// describe a smaller tree than the walk saw, so it is never cached.
+    capture_complete: bool,
 }
 
-impl Collector<'_> {
-    /// One dive per directory. The listing answers three questions at once:
-    /// which anchors live here, which subdirectories exist, and which of them
-    /// may be an artifact. Source files that are not manifests are never
-    /// stat'ed.
-    fn walk(&mut self, dir: &Path, depth: usize, max_depth: usize) {
-        if self.cache_roots.iter().any(|cache| safety::is_within(cache, dir)) {
-            return;
+/// One directory waiting to be listed by the project walk.
+struct WalkJob {
+    path: PathBuf,
+    depth: usize,
+}
+
+/// One artifact measured by a walk worker, ready to merge.
+struct BuiltArtifact {
+    key: String,
+    artifact: DevArtifact,
+    stats: SizeStats,
+    measured: Duration,
+    /// 48-bit file record number of the artifact directory.
+    id: Option<u64>,
+}
+
+/// Upper bound on project-walk workers. A walk is metadata-bound, so a handful
+/// of workers hides the per-request latency without flooding one device queue.
+const MAX_WALK_THREADS: usize = 16;
+
+/// Walk every project root with several workers and return the merged results.
+///
+/// Listing, manifest detection and artifact measurement of one directory all
+/// happen on the worker that claimed it, so no lock is held while the disk is
+/// answering. Workers share only the queue and the short artifact insert.
+fn walk_projects<'a>(
+    roots: &[PathBuf],
+    max_depth: usize,
+    dirs: &'a BaseDirs,
+    cache_roots: &[PathBuf],
+    profile: Option<ScanProfile>,
+    capture_ids: bool,
+) -> Collector<'a> {
+    let collector = Collector {
+        artifacts: BTreeMap::new(),
+        anchors: BTreeSet::new(),
+        scanned_projects: 0,
+        warnings: Vec::new(),
+        dirs,
+        cache_keys: cache_roots.iter().map(|path| safety::path_key(path)).collect(),
+        root_volume: roots.first().and_then(|root| platform::volume_of(root)),
+        profile,
+        capture_ids,
+        dir_ids: Vec::new(),
+        artifact_ids: Vec::new(),
+        capture_complete: true,
+    };
+    let walk = WalkShared {
+        collector: Mutex::new(collector),
+        max_depth,
+        queue: Mutex::new(Vec::new()),
+        wake: Condvar::new(),
+        outstanding: AtomicUsize::new(roots.len()),
+        capture: capture_ids,
+    };
+    let started = Instant::now();
+    let workers = walk_worker_count();
+
+    if workers == 1 {
+        let mut stack: Vec<WalkJob> = roots.iter().rev().map(|path| WalkJob { path: path.clone(), depth: 0 }).collect();
+        while let Some(job) = stack.pop() {
+            stack.extend(walk.visit(job));
         }
-        let started = self.profile.as_ref().map(|_| Instant::now());
+    }
+    else if !roots.is_empty() {
+        // The initial outstanding count stands for these roots, so they are
+        // queued before any worker looks for work.
+        walk.queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend(roots.iter().rev().map(|path| WalkJob { path: path.clone(), depth: 0 }));
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| walk.run());
+            }
+        });
+    }
+
+    let mut collector = walk.collector.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(profile) = collector.profile.as_mut() {
+        // The stage is wall clock: it is what the operator waits for. The
+        // per-worker sums live in the measurement stage instead.
+        profile.walk = started.elapsed();
+    }
+    collector
+}
+
+/// Worker count for the walk, clamped so a wide machine does not open a
+/// disproportionate number of directory handles for one tree.
+fn walk_worker_count() -> usize {
+    std::thread::available_parallelism().map_or(1, |width| width.get()).clamp(1, MAX_WALK_THREADS)
+}
+
+/// Shared queue and merged results of one project walk.
+struct WalkShared<'a> {
+    collector: Mutex<Collector<'a>>,
+    max_depth: usize,
+    queue: Mutex<Vec<WalkJob>>,
+    wake: Condvar,
+    /// Directories queued or being listed. The walk ends when it reaches zero.
+    outstanding: AtomicUsize,
+    /// Capture file record numbers for the cache. Mirrors the collector flag so
+    /// a worker can skip the extra handle without taking the lock.
+    capture: bool,
+}
+
+impl WalkShared<'_> {
+    /// Worker loop: claim one directory, list it, publish its children.
+    fn run(&self) {
+        loop {
+            let job = {
+                let mut queue = self.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                loop {
+                    if let Some(job) = queue.pop() {
+                        break job;
+                    }
+                    if self.outstanding.load(Ordering::Acquire) == 0 {
+                        return;
+                    }
+                    queue = self.wake.wait(queue).unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            };
+
+            let children = self.visit(job);
+
+            let mut queue = self.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A worker only waits on an empty queue, so only that state needs a
+            // wake-up. Notifying after every directory would wake the whole
+            // pool to let one worker claim one job.
+            let was_empty = queue.is_empty();
+            let queued = !children.is_empty();
+            if queued {
+                self.outstanding.fetch_add(children.len(), Ordering::AcqRel);
+                queue.extend(children);
+            }
+            // The last decrement closes the walk and every waiter must observe
+            // it.
+            let closed = self.outstanding.fetch_sub(1, Ordering::AcqRel) == 1;
+            drop(queue);
+            if closed || (was_empty && queued) {
+                self.wake.notify_all();
+            }
+        }
+    }
+
+    /// List one directory, register what it justifies, and hand its
+    /// subdirectories back to the queue.
+    fn visit(&self, job: WalkJob) -> Vec<WalkJob> {
+        if self.is_cache(&job.path) {
+            return Vec::new();
+        }
+
+        // Only captured when a journal is readable: one directory handle per
+        // listed directory buys the next scan's verified hit.
+        let file_id = if self.capture { usn::file_id(&job.path) } else { None };
+
         let mut manifests = BTreeSet::new();
         let mut children: Vec<PathBuf> = Vec::new();
         let mut git_file = false;
         let mut unreadable = false;
 
-        match boost_fs::read_dir(dir) {
+        // One listing per directory answers three questions at once: which
+        // anchors live here, which subdirectories exist, and which of them may
+        // be an artifact. Files that are not manifests are never stat'ed.
+        match boost_fs::read_dir(&job.path) {
             Ok(read) => {
                 for item in read.flatten() {
                     let Ok(file_type) = item.file_type()
@@ -767,88 +1262,86 @@ impl Collector<'_> {
             Err(_) => unreadable = true,
         }
 
-        // Only the listing of this directory is charged to `scan`: artifact
-        // sizing and recursion into children have their own stage, so an outer
-        // directory must not absorb the time of its whole subtree.
-        if let (Some(profile), Some(start)) = (self.profile.as_mut(), started) {
-            profile.walk += start.elapsed();
-            profile.dirs += 1;
+        {
+            let mut collector = self.collector.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(profile) = collector.profile.as_mut() {
+                profile.dirs += 1;
+            }
+            if collector.capture_ids {
+                match file_id {
+                    Some(id) => collector.dir_ids.push(id),
+                    None => collector.capture_complete = false,
+                }
+            }
         }
 
         // A linked worktree whose gitdir is gone is one whole-tree artifact:
         // no git command runs in the directory anymore, so its manifest, if
         // any, cannot justify keeping the checkout.
-        if git_file && rules::dead_worktree(dir) {
-            self.add_dead_worktree(dir);
-            return;
+        if git_file && rules::dead_worktree(&job.path) {
+            self.add_dead_worktree(&job.path);
+            return Vec::new();
         }
 
         if !manifests.is_empty() {
             // A manifest inside an installed program or an editor extension
             // belongs to a shipped product, so neither its artifacts nor its
             // children are user-rebuildable projects.
-            if rules::is_installed_program_path(dir) {
-                return;
+            if rules::is_installed_program_path(&job.path) {
+                return Vec::new();
             }
-            self.scanned_projects += 1;
+            {
+                let mut collector = self.collector.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                collector.scanned_projects += 1;
+                collector.anchors.extend(manifests.iter().copied());
+            }
             for manifest in &manifests {
-                self.anchors.insert(*manifest);
                 for rule in rules::project_rules(*manifest) {
-                    self.add_project_artifact(dir, &children, rule);
+                    self.add_project_artifact(&job.path, &children, rule);
                 }
             }
         }
 
         if unreadable {
-            self.warnings.push(format!("cannot read {}; subtree skipped", dir.display()));
+            self.warn(format!("cannot read {}; subtree skipped", job.path.display()));
         }
 
-        if depth < max_depth {
-            for child in &children {
-                let Some(name) = child.file_name()
-                else {
-                    continue;
-                };
-                if rules::should_skip_descend(name) {
-                    continue;
-                }
-                self.walk(child, depth + 1, max_depth);
-            }
+        if job.depth >= self.max_depth {
+            return Vec::new();
         }
+        children
+            .into_iter()
+            .filter(|child| child.file_name().is_some_and(|name| !rules::should_skip_descend(name)))
+            .map(|path| WalkJob { path, depth: job.depth + 1 })
+            .collect()
     }
 
-    fn add_project_artifact(&mut self, root: &Path, children: &[PathBuf], rule: &'static ProjectRule) {
-        let mut parts = rule.artifact.split('/');
-        let first = parts.next().unwrap_or(rule.artifact);
-        let path = if parts.next().is_some() {
-            rules::artifact_path(root, rule.artifact)
+    /// A package-manager cache root is never a user project, so its subtree is
+    /// not listed.
+    fn is_cache(&self, dir: &Path) -> bool {
+        let collector = self.collector.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if collector.cache_keys.is_empty() {
+            return false;
         }
-        else {
-            let Some(child) = children.iter().find(|child| child.file_name().is_some_and(|name| os_eq_ignore_ascii(name, first)))
-            else {
-                return;
-            };
-            child.clone()
-        };
+        let key = safety::path_key(dir);
+        collector.cache_keys.iter().any(|cache| key == *cache || (key.starts_with(cache) && key.as_bytes().get(cache.len()) == Some(&b'\\')))
+    }
 
-        let Ok(meta) = boost_fs::symlink_metadata(&path)
+    fn add_project_artifact(&self, root: &Path, children: &[PathBuf], rule: &ProjectRule) {
+        let Some(path) = artifact_candidate(root, children, rule)
         else {
             return;
         };
-        if !meta.is_dir() || platform::is_link_like(&meta) {
-            return;
-        }
-        if rules::is_protected(&path) {
-            return;
-        }
         let key = path.to_string_lossy().to_ascii_lowercase();
-        if self.artifacts.contains_key(&key) {
+        if self.is_known(&key) {
             return;
         }
 
+        let id = if self.capture { usn::file_id(&path) } else { None };
         let mut warnings = Vec::new();
-        let stats = self.measure(&path, &mut warnings);
-        let bytes = stats.bytes;
+        let started = Instant::now();
+        let stats = dir_size_with(&path, &mut warnings, 1);
+        let measured = started.elapsed();
         let volume = platform::volume_of(&path);
         let root_volume = platform::volume_of(root);
         let cross_volume = match (&volume, &root_volume) {
@@ -857,7 +1350,7 @@ impl Collector<'_> {
         };
         let artifact = DevArtifact {
             path: path.display().to_string(),
-            bytes,
+            bytes: stats.bytes,
             level: 1,
             risk: RiskLevel::ProjectLocal,
             ecosystem: rule.ecosystem,
@@ -870,22 +1363,25 @@ impl Collector<'_> {
             baseline: baseline_of(&stats),
             warnings,
         };
-        self.artifacts.insert(key, artifact);
+        self.insert(BuiltArtifact { key, artifact, stats, measured, id });
     }
 
     /// Register a dead linked worktree as one whole-tree level-1 artifact. The
     /// claim is the `.git` file's missing `gitdir:`, re-derived before any
     /// delete, and the worktree never feeds the global-cache anchor gate.
-    fn add_dead_worktree(&mut self, root: &Path) {
+    fn add_dead_worktree(&self, root: &Path) {
         if rules::is_protected(root) {
             return;
         }
         let key = root.to_string_lossy().to_ascii_lowercase();
-        if self.artifacts.contains_key(&key) {
+        if self.is_known(&key) {
             return;
         }
+        let id = if self.capture { usn::file_id(root) } else { None };
         let mut warnings = Vec::new();
-        let stats = self.measure(root, &mut warnings);
+        let started = Instant::now();
+        let stats = dir_size_with(root, &mut warnings, 1);
+        let measured = started.elapsed();
         let artifact = DevArtifact {
             path: root.display().to_string(),
             bytes: stats.bytes,
@@ -901,9 +1397,63 @@ impl Collector<'_> {
             baseline: baseline_of(&stats),
             warnings,
         };
-        self.artifacts.insert(key, artifact);
+        self.insert(BuiltArtifact { key, artifact, stats, measured, id });
     }
 
+    fn is_known(&self, key: &str) -> bool {
+        self.collector.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).artifacts.contains_key(key)
+    }
+
+    fn insert(&self, built: BuiltArtifact) {
+        let BuiltArtifact { key, artifact, stats, measured, id } = built;
+        let mut collector = self.collector.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(profile) = collector.profile.as_mut() {
+            profile.measure += measured;
+            profile.measured_dirs += stats.dirs;
+            profile.files += stats.files;
+            profile.bytes += stats.bytes;
+        }
+        if collector.capture_ids {
+            match id {
+                Some(id) => collector.artifact_ids.push(id),
+                None => collector.capture_complete = false,
+            }
+        }
+        // The first hit for a path wins: two anchors in one directory can name
+        // the same artifact, and it is measured once.
+        collector.artifacts.entry(key).or_insert(artifact);
+    }
+
+    fn warn(&self, warning: String) {
+        self.collector.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).warnings.push(warning);
+    }
+}
+
+/// The artifact path one rule justifies in a directory, after the path-only
+/// gates. No measurement happens here, so a caller can reject a known artifact
+/// first.
+fn artifact_candidate(root: &Path, children: &[PathBuf], rule: &ProjectRule) -> Option<PathBuf> {
+    let mut parts = rule.artifact.split('/');
+    let first = parts.next().unwrap_or(rule.artifact);
+    let path = if parts.next().is_some() {
+        rules::artifact_path(root, rule.artifact)
+    }
+    else {
+        let child = children.iter().find(|child| child.file_name().is_some_and(|name| os_eq_ignore_ascii(name, first)))?;
+        child.clone()
+    };
+
+    let meta = boost_fs::symlink_metadata(&path).ok()?;
+    if !meta.is_dir() || platform::is_link_like(&meta) {
+        return None;
+    }
+    if rules::is_protected(&path) {
+        return None;
+    }
+    Some(path)
+}
+
+impl Collector<'_> {
     /// Size one artifact subtree in a single dive. Every artifact found during
     /// the walk is measured exactly once, and the measurement is not skipped
     /// for subtrees that did not become candidates.
@@ -960,6 +1510,14 @@ impl Collector<'_> {
                 warnings,
             };
             self.artifacts.insert(key, artifact);
+            // The parent of a level-2 cache is never walked, so its own id is
+            // what proves later that the directory was not renamed or removed.
+            if self.capture_ids {
+                match usn::file_id(&spec.path) {
+                    Some(id) => self.artifact_ids.push(id),
+                    None => self.capture_complete = false,
+                }
+            }
         }
     }
 }
@@ -1052,10 +1610,46 @@ pub(crate) fn resolve_artifact(path: &Path, dirs: &BaseDirs) -> std::result::Res
     if specs.iter().any(|spec| spec.path == path) { Ok(()) } else { Err(SkipReason::RuleMismatch) }
 }
 
+/// Evaluate artifacts with up to `workers` threads, keeping the input order.
+///
+/// Every check renames its own directory for the occupancy probe, so two
+/// artifacts never touch the same path. A probe that fails is still a skip,
+/// exactly as in the serial path.
+fn evaluate_all(artifacts: &[DevArtifact], dirs: &BaseDirs, workers: usize) -> Vec<Option<SkipReason>> {
+    if workers <= 1 || artifacts.len() < 2 {
+        return artifacts.iter().map(|artifact| evaluate(artifact, dirs)).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<Option<SkipReason>>>> = Mutex::new(vec![None; artifacts.len()]);
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(artifacts.len()) {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(artifact) = artifacts.get(index)
+                    else {
+                        break;
+                    };
+                    let reason = evaluate(artifact, dirs);
+                    results.lock().unwrap_or_else(|poisoned| poisoned.into_inner())[index] = Some(reason);
+                }
+            });
+        }
+    });
+    results.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner()).into_iter().flatten().collect()
+}
+
 fn evaluate(artifact: &DevArtifact, dirs: &BaseDirs) -> Option<SkipReason> {
     let path = Path::new(&artifact.path);
     if let Some(reason) = gate_path(path, dirs) {
         return Some(reason);
+    }
+
+    // A zero-byte artifact holds nothing: a pnpm-style link farm and an
+    // already-empty directory measure the same. It stays in the report, but a
+    // plan never selects it, so `removable_bytes` is a sum of real bytes.
+    if artifact.bytes == 0 {
+        return Some(SkipReason::Empty);
     }
 
     if artifact.level == 1 {
@@ -1133,50 +1727,54 @@ fn probe_in_use(path: &Path) -> bool {
     boost_fs::rename(&probe, path).is_err()
 }
 
-/// Size one artifact subtree with the `boost-fs` walk kernel. Entry attributes
-/// come from the listing that produced the entry, so the dive costs one
-/// listing per directory and no separate stat, and reparse points are pruned
-/// by the walk itself instead of being descended into and measured.
+/// Size one artifact subtree with the `boost-fs` parallel walk kernel. Folder
+/// listings run on several workers, entry attributes come from the listing that
+/// produced the entry so the dive costs no separate stat, and reparse points are
+/// pruned by the walk itself instead of being descended into and measured.
 fn dir_size(path: &Path, warnings: &mut Vec<String>) -> SizeStats {
-    let mut stats = SizeStats::default();
-    let mut stamp: Vec<StampEntry> = Vec::new();
-    let mut root_listed = true;
+    dir_size_with(path, warnings, 0)
+}
 
-    for item in Walker::new(path).error_policy(ErrorPolicy::Lenient) {
-        match item {
-            Ok(entry) => {
-                if entry.is_folder() {
-                    stats.dirs += 1;
-                }
-                let Ok(meta) = entry.metadata()
-                else {
-                    continue;
+/// `threads == 0` asks for the host's parallelism. A project-walk worker passes
+/// `1` because it already runs beside the other walkers.
+fn dir_size_with(path: &Path, warnings: &mut Vec<String>, threads: usize) -> SizeStats {
+    let scan = parallel_scan(path, &ScanOptions { threads, ..ScanOptions::default() });
+    let mut stats = SizeStats { bytes: scan.bytes, dirs: scan.folders, files: scan.files, stamp: None };
+
+    // The stamp replays exactly what the listing reported, so a later re-measure
+    // can prove the directory did not change instead of walking it again.
+    if scan.root_readable {
+        let entries = scan
+            .top
+            .into_iter()
+            .map(|entry| {
+                let kind = match entry.kind {
+                    TopKind::File => 0,
+                    TopKind::Folder => 1,
+                    TopKind::Link => 2,
                 };
-                if entry.depth() == 1 {
-                    stamp.push(stamp_entry(entry.file_name(), &meta));
+                let modified = if kind == 0 {
+                    entry.modified.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(0, |age| age.as_nanos() as u64)
                 }
-                if platform::is_link_like(&meta) {
-                    continue;
-                }
-                if entry.is_file() {
-                    stats.files += 1;
-                    stats.bytes = stats.bytes.saturating_add(meta.len());
-                }
-            }
-            Err(error) => {
-                if error.depth() == 0 {
-                    root_listed = false;
-                }
-                if warnings.len() < 8
-                    && let Some(dir) = error.path()
-                {
-                    warnings.push(format!("cannot read {}; size may be incomplete", dir.display()));
-                }
-            }
-        }
+                else {
+                    0
+                };
+                StampEntry { name: entry.name.as_encoded_bytes().to_vec(), kind, len: entry.len, modified }
+            })
+            .collect();
+        stats.stamp = Some(stamp_of(entries));
     }
 
-    stats.stamp = root_listed.then(|| stamp_of(stamp));
+    // Every unreadable entry makes the byte total a lower bound, and the report
+    // says so instead of presenting an understated size as exact.
+    for dir in &scan.error_paths {
+        warnings.push(format!("cannot read {}; size is a lower bound", dir.display()));
+    }
+    let unreported = scan.errors.saturating_sub(scan.error_paths.len() as u64);
+    if unreported > 0 {
+        warnings.push(format!("{unreported} further entries could not be read; size is a lower bound"));
+    }
+
     stats
 }
 
@@ -1208,7 +1806,11 @@ fn stamp_entry(name: &std::ffi::OsStr, meta: &fs::Metadata) -> StampEntry {
     else {
         0
     };
-    StampEntry { name: name.as_encoded_bytes().to_vec(), kind, len: meta.len(), modified }
+    // The scan-time stamp comes from a listing, which reports a length only for
+    // files. A folder or link records `0` here too, so a re-measure of the same
+    // directory always reproduces the scan-time digest.
+    let len = if kind == 0 { meta.len() } else { 0 };
+    StampEntry { name: name.as_encoded_bytes().to_vec(), kind, len, modified }
 }
 
 /// Order-independent digest: entries are sorted by name first, so the same
@@ -1553,6 +2155,33 @@ mod tests {
             warnings: Vec::new(),
         };
         assert_eq!(evaluate(&lockfile, &base(&root)), Some(SkipReason::ProtectedPath));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// An artifact that measured zero bytes holds nothing: a pnpm-style link
+    /// farm and an already-empty folder look the same. It stays in the report,
+    /// but a plan never selects it and it adds nothing to `removable_bytes`.
+    #[test]
+    fn plan_skips_zero_byte_artifacts() {
+        let _guard = FIXTURE_LOCK.lock().unwrap();
+        let root = fixture("plan-empty");
+        touch(&root.join("app").join("Cargo.toml"), 16);
+        fs::create_dir_all(root.join("app").join("target")).unwrap();
+
+        let report = dev_scan_with(
+            DevScanOptions { roots: vec![root.display().to_string()], include_global: false, max_depth: None, limit: None },
+            &base(&root),
+        )
+        .unwrap();
+        let artifact = report.artifacts.into_iter().find(|a| a.path.contains("target")).unwrap();
+        assert_eq!(artifact.bytes, 0);
+
+        let plan = dev_plan_with(report_of(vec![artifact], &root), DeleteMode::Permanent, &base(&root));
+        assert_eq!(plan.items[0].skip_reason, Some(SkipReason::Empty));
+        assert!(!plan.items[0].removable);
+        assert_eq!(plan.removable_bytes, 0);
+        assert_eq!(plan.total_bytes, 0);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1980,6 +2609,7 @@ mod tests {
             artifacts,
             warnings: Vec::new(),
             scanned_at_unix_ms: 0,
+            cache: None,
             profile: None,
         }
     }
@@ -2002,7 +2632,119 @@ mod tests {
             skipped_bytes: total_bytes - removable_bytes,
             warnings: Vec::new(),
             scanned_at_unix_ms: report.scanned_at_unix_ms,
+            cache: report.cache,
             profile: None,
         }
+    }
+
+    fn usn_record(frn: u64, parent_frn: u64, attributes: u32, name: &str, reason: u32) -> usn::Record {
+        usn::Record { frn, parent_frn, reason, attributes, name: name.to_string() }
+    }
+
+    #[test]
+    fn cache_invalidation_follows_the_shape_of_the_walked_tree() {
+        const DIRECTORY: u32 = 0x10;
+        let dirs: HashSet<u64> = [10, 20].into_iter().collect();
+        let artifacts: HashSet<u64> = [30].into_iter().collect();
+        let paths: HashMap<u64, PathBuf> = HashMap::new();
+        let invalidates = |record: &usn::Record| record_invalidates(&dirs, &artifacts, &paths, record).is_some();
+
+        // A new project directory inside a listed directory changes the tree.
+        assert!(invalidates(&usn_record(99, 10, DIRECTORY, "new-project", 0x100)));
+        // A deleted listed directory changes it too.
+        assert!(invalidates(&usn_record(10, 1, DIRECTORY, "gone", 0x200)));
+        // Ordinary files never do.
+        assert!(!invalidates(&usn_record(99, 10, 0, "notes.txt", 0x100)));
+        assert!(!invalidates(&usn_record(99, 10, 0, "notes.txt", 0x6)));
+        // Anchor files do, because they justify artifacts and level-2 scope.
+        assert!(invalidates(&usn_record(99, 10, 0, "Cargo.toml", 0x100)));
+        assert!(invalidates(&usn_record(99, 10, 0, ".git", 0x100)));
+        // Content churn inside an artifact is remeasured, not cached.
+        assert!(!invalidates(&usn_record(99, 30, 0, "index.js", 0x6)));
+        // Removing a level-2 cache whose parent was never walked invalidates.
+        assert!(invalidates(&usn_record(30, 1, DIRECTORY, "pnpm-store", 0x200)));
+        assert!(!invalidates(&usn_record(30, 1, DIRECTORY, "pnpm-store", 0x8000)));
+        // Everything else on the volume is unrelated.
+        assert!(!invalidates(&usn_record(77, 66, 0, "other.txt", 0x100)));
+    }
+
+    #[test]
+    fn an_artifact_rename_that_was_restored_does_not_invalidate() {
+        let _guard = FIXTURE_LOCK.lock().unwrap();
+        let root = fixture("cache-probe");
+        let dist = root.join("dist");
+        touch(&dist.join("bundle.js"), 8);
+        let Some(id) = usn::file_id(&dist)
+        else {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        };
+
+        let dirs = HashSet::new();
+        let artifacts: HashSet<u64> = [id].into_iter().collect();
+        let paths: HashMap<u64, PathBuf> = [(id, dist.clone())].into_iter().collect();
+        // The occupancy probe renames the artifact and restores the name; the
+        // journal reports both directions of that rename.
+        let rename = usn_record(id, 4242, 0x10, "dist", usn::REASON_RENAME_OLD_NAME);
+        assert!(record_invalidates(&dirs, &artifacts, &paths, &rename).is_none(), "a rename that left the artifact in place is not a removal");
+
+        // Once the directory is really gone, the same record invalidates.
+        fs::remove_dir_all(&dist).unwrap();
+        assert!(record_invalidates(&dirs, &artifacts, &paths, &rename).is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_cached_artifact_is_measured_again_and_gets_a_fresh_baseline() {
+        let _guard = FIXTURE_LOCK.lock().unwrap();
+        let root = fixture("cache-remeasure");
+        let dist = root.join("dist");
+        touch(&dist.join("bundle.js"), 128);
+
+        let cached = DevArtifact {
+            path: dist.display().to_string(),
+            bytes: 1,
+            level: 1,
+            risk: RiskLevel::ProjectLocal,
+            ecosystem: Ecosystem::Node,
+            rule: "package.json → dist/".to_string(),
+            anchor: "package.json".to_string(),
+            project_root: Some(root.display().to_string()),
+            volume: platform::volume_of(&dist),
+            cross_volume: false,
+            default_selected: true,
+            baseline: None,
+            warnings: Vec::new(),
+        };
+
+        let measured = remeasure_artifacts(std::slice::from_ref(&cached), &mut None);
+        assert_eq!(measured[0].bytes, 128, "the cached byte count must not survive");
+        assert_eq!(measured[0].path, cached.path);
+        assert!(measured[0].baseline.is_some(), "the fresh measurement must carry a delete-time baseline");
+
+        touch(&dist.join("extra.js"), 64);
+        let again = remeasure_artifacts(&measured, &mut None);
+        assert_eq!(again[0].bytes, 192);
+        assert_ne!(again[0].baseline.as_ref().unwrap().stamp, measured[0].baseline.as_ref().unwrap().stamp);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_cache_only_covers_one_volume() {
+        let _guard = FIXTURE_LOCK.lock().unwrap();
+        let root = fixture("cache-volume");
+        let home = BaseDirs { home: Some(root.clone()), ..BaseDirs::default() };
+        assert_eq!(cache_volume(std::slice::from_ref(&root), &home, false), platform::volume_of(&root));
+
+        // A second root on another volume disables the cache instead of
+        // pretending one journal describes both.
+        #[cfg(windows)]
+        {
+            let other = PathBuf::from(r"D:\");
+            if platform::volume_of(&other) != platform::volume_of(&root) {
+                assert_eq!(cache_volume(&[root.clone(), other], &home, false), None);
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }
