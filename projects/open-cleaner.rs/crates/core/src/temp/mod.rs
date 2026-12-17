@@ -213,6 +213,11 @@ struct ScanOutput {
     skipped: TempSkips,
     warnings: Vec<String>,
     paths: ProcessPaths,
+    /// Working directories of running processes that live strictly inside the
+    /// root. A process elsewhere on the machine is not using the temp tree and
+    /// must not shield it: a shell started in the home directory would
+    /// otherwise exclude every directory under the root.
+    cwd_dirs: Vec<PathBuf>,
     /// Process `TEMP`/`TMP` directories inside the root, excluding the root
     /// itself. Anything below these is never entered.
     temp_dirs: Vec<PathBuf>,
@@ -242,8 +247,8 @@ fn modified_unix_ms(meta: &std::fs::Metadata) -> Option<u64> {
     meta.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map(|elapsed| elapsed.as_millis() as u64)
 }
 
-fn is_cwd_shielded(dir: &Path, paths: &ProcessPaths) -> bool {
-    paths.dirs.iter().any(|cwd| safety::is_within(cwd, dir))
+fn is_cwd_shielded(dir: &Path, cwd_dirs: &[PathBuf]) -> bool {
+    cwd_dirs.iter().any(|cwd| safety::is_within(cwd, dir))
 }
 
 fn is_in_shielded_dir(dir: &Path, shielded: &[PathBuf]) -> bool {
@@ -310,6 +315,8 @@ fn walk_with(root: &Path, threshold_days_value: u64, cutoff_ms: u64, paths: Proc
             root.display()
         )));
     }
+    let cwd_dirs: Vec<PathBuf> =
+        paths.dirs.iter().filter(|cwd| safety::is_within(root, cwd) && safety::path_key(cwd) != safety::path_key(root)).cloned().collect();
     let temp_dirs: Vec<PathBuf> = paths
         .temp_dirs
         .iter()
@@ -329,6 +336,7 @@ fn walk_with(root: &Path, threshold_days_value: u64, cutoff_ms: u64, paths: Proc
         skipped: TempSkips::default(),
         warnings: Vec::new(),
         paths,
+        cwd_dirs,
         temp_dirs,
         program_dirs,
     };
@@ -388,7 +396,7 @@ fn walk_with(root: &Path, threshold_days_value: u64, cutoff_ms: u64, paths: Proc
                     output.skipped.add(SkipCategory::Protected, 0);
                     continue;
                 }
-                if is_cwd_shielded(&path, &output.paths) {
+                if is_cwd_shielded(&path, &output.cwd_dirs) {
                     output.skipped.add(SkipCategory::CwdShielded, 0);
                     continue;
                 }
@@ -804,6 +812,44 @@ mod tests {
         .expect("plan");
         assert_eq!(report.candidate_files, 1);
         assert_eq!(report.skipped.dev_root, 1);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A shell or service whose working directory is an ancestor of the temp
+    /// root (a very common state: a process started from the home directory)
+    /// must not shield the whole tree. Only a working directory that lives
+    /// inside the root marks a process as using that temp workspace.
+    #[test]
+    fn a_process_working_directory_above_the_root_does_not_shield_it() {
+        let root = unique_root("temp-cwd-ancestor");
+        write_file(&root.join("old.bin"), 1024, 60);
+        let ancestor = root.parent().expect("root parent").to_path_buf();
+        let report = plan_with(
+            TempOptions { root: Some(root.display().to_string()), older_than_days: Some(7), sample_limit: Some(0) },
+            ProcessPaths { dirs: vec![ancestor], ..ProcessPaths::default() },
+        )
+        .expect("plan");
+        assert_eq!(report.skipped.cwd_shielded, 0, "an ancestor cwd must not shield the temp root");
+        assert_eq!(report.candidate_files, 1);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A process working inside a temp subdirectory still shields that
+    /// workspace and only that workspace.
+    #[test]
+    fn a_process_working_directory_inside_the_root_shields_only_its_subtree() {
+        let root = unique_root("temp-cwd-inside");
+        let workspace = root.join("workspace");
+        write_file(&workspace.join("stale.bin"), 1024, 60);
+        write_file(&root.join("outside").join("stale.bin"), 1024, 60);
+        let report = plan_with(
+            TempOptions { root: Some(root.display().to_string()), older_than_days: Some(7), sample_limit: Some(0) },
+            ProcessPaths { dirs: vec![workspace.clone()], ..ProcessPaths::default() },
+        )
+        .expect("plan");
+        assert_eq!(report.skipped.cwd_shielded, 1);
+        assert_eq!(report.candidate_files, 1);
+        assert!(report.samples.iter().all(|sample| !sample.path.contains("workspace")), "{:?}", report.samples);
         std::fs::remove_dir_all(&root).ok();
     }
 

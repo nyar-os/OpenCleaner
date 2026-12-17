@@ -76,9 +76,13 @@ impl Ord for Ranked {
     }
 }
 
-/// Depth cap of the scan. Entries deeper than this below the root are not
-/// listed, which keeps temp trees with pathological nesting finite.
-const MAX_DEPTH: usize = 9;
+/// Depth cap of the scan. Reparse points are pruned by the walker, so the cap
+/// only bounds genuinely deep trees. It used to be 9, which silently dropped
+/// real content: a whole-volume scan reported 165 GB on a volume holding
+/// 363 GB, because package caches and build trees nest far deeper than nine
+/// levels. The total now covers realistic nesting while still keeping a
+/// pathological tree finite.
+const MAX_DEPTH: usize = 32;
 
 pub fn scan(options: ScanOptions) -> Result<ScanReport> {
     let root = options.root.map(PathBuf::from).unwrap_or_else(default_scan_root);
@@ -375,6 +379,30 @@ mod tests {
         let buckets: Vec<(&str, u64)> = report.dirs.iter().map(|entry| (entry.path.as_str(), entry.bytes)).collect();
         assert_eq!(buckets, vec![("big", 10), ("(root)", 2), ("small", 1)], "{report:#?}");
         assert_eq!(report.dirs.iter().map(|entry| entry.bytes).sum::<u64>(), report.total_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Deep package and build trees (node_modules, cargo checkouts, toolchains)
+    /// nest far beyond nine levels. A scan cap that low silently reported a
+    /// fraction of the real size: a whole-volume scan showed 165 GB on a volume
+    /// holding 363 GB. Every nested file must contribute to the total and to
+    /// its first-level bucket.
+    #[test]
+    fn deeply_nested_files_count_toward_the_total() {
+        let dir = crate::fixtures::fixture_dir("scan-deep");
+        let mut deep = dir.join("top");
+        for level in 0..12 {
+            deep = deep.join(format!("d{level}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("deep.bin"), vec![0u8; 1024]).unwrap();
+
+        let report = scan(ScanOptions { root: Some(dir.display().to_string()), limit: Some(10), by_dir: true }).unwrap();
+        assert_eq!(report.total_bytes, 1024, "{report:#?}");
+        assert_eq!(report.entries.len(), 1, "{report:#?}");
+        let buckets: Vec<(&str, u64)> = report.dirs.iter().map(|entry| (entry.path.as_str(), entry.bytes)).collect();
+        assert_eq!(buckets, vec![("top", 1024)], "{report:#?}");
 
         let _ = fs::remove_dir_all(&dir);
     }
