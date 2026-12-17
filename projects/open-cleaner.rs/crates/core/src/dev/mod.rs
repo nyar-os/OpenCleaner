@@ -731,10 +731,12 @@ fn dev_scan_with(options: DevScanOptions, dirs: &BaseDirs) -> Result<DevScanRepo
                     cache_serial = usn::volume_serial(&volume);
                     let scope =
                         CacheScope { volume: &volume, serial: cache_serial, roots: &roots, max_depth, include_global: options.include_global };
-                    let outcome = match cache::path(dirs).and_then(|file| cache::load(&file, &volume)) {
-                        None => Err("no-cache-file".to_string()),
-                        Some(entry) => cache_verify(&entry, &mut handle, state, &scope).map(|()| entry),
-                    };
+                    let scope_roots = root_keys(&roots);
+                    let outcome =
+                        match cache::path(dirs).and_then(|file| cache::load(&file, &volume, &scope_roots, max_depth, options.include_global)) {
+                            None => Err("no-cache-file".to_string()),
+                            Some(entry) => cache_verify(&entry, &mut handle, state, &scope).map(|()| entry),
+                        };
                     match outcome {
                         Ok(entry) => {
                             cache_state = Some(DevCacheState::hit(entry.dir_ids.len() as u64, state.next_usn));
